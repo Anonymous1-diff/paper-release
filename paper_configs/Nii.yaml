@@ -1,0 +1,93 @@
+#Copyright Snap Inc. 2021. This sample code is made available by Snap Inc. for informational purposes only.
+#No license, whether implied or otherwise, is granted in or to such code (including any rights to copy, modify,
+#publish, distribute and/or commercialize such code), unless you have entered into a separate agreement for such rights.
+#Such code is provided as-is, without warranty of any kind, express or implied, including any warranties of merchantability,
+#title, fitness for a particular purpose, non-infringement, or that such code is free of defects, errors or viruses.
+#In no event will Snap Inc. be liable for any damages or losses of any kind arising from the sample code or your use thereof.
+
+
+dataset_params:
+  root_dir: data/ukbb/matched/MR
+  image_size: 128      # 空间尺寸 (H=W)
+  channels: 11         # Z 方向切片数（等于你的心脏层数）
+  target_T: 11         # 时间帧数（心动周期内帧数）
+  exts: ['.nii', '.nii.gz']
+  sampling: random     # 'random'（随机两帧）或 'uniform'（首尾帧）
+  strict_z: True      # 若Z与channels不匹配时是否直接报错
+  mean: [0.0, 0.0, 0.0]  # 保留接口兼容性（不会真正使用）
+
+
+model_params:
+  num_regions: 256
+  num_channels: 11
+  estimate_affine: True
+  revert_axis_swap: True
+  bg_predictor_params:
+    block_expansion: 32
+    max_features: 1024
+    num_blocks: 5
+    # bg_type: 'affine'
+    bg_type: 'zero'
+  region_predictor_params:
+    temperature: 0.1
+    block_expansion: 32
+    max_features: 1024
+    scale_factor: 1
+    num_blocks: 5
+    pca_based: True
+    pad: 0
+    fast_svd: False
+  generator_params:
+    block_expansion: 64
+    max_features: 512
+    num_down_blocks: 2
+    num_bottleneck_blocks: 6
+    skips: True
+    # 新增（也可在构造时传）：
+    use_internal_flow: False
+    intensity_residual: True
+    pixelwise_flow_predictor_params: null  # 走 reg，不用内部flow
+    # pixelwise_flow_predictor_params:
+    #   block_expansion: 64
+    #   max_features: 1024
+    #   num_blocks: 5
+    #   scale_factor: 1
+    #   use_deformed_source: True
+    #   use_covar_heatmap: True
+    #   estimate_occlusion_map: False
+  avd_network_params:
+    id_bottle_size: 64
+    pose_bottle_size: 64
+
+train_params:
+  max_epochs: 100
+  num_repeats: 100
+  epoch_milestones: [60, 90]
+  lr: 2.0e-4
+  batch_size: 8
+  dataloader_workers: 8
+  print_freq: 10
+  save_img_freq: 1500
+  update_ckpt_freq: 5000
+  scales: [1, 0.5, 0.25, 0.125]
+  transform_params:
+    sigma_affine: 0.05
+    sigma_tps: 0.005
+    points_tps: 5
+  loss_weights:
+    reconstruction: 1
+    seg_teacher: 3
+    perceptual: [0,0,0,0,0]     # 先关
+    # equivariance_shift: 0
+    # equivariance_affine: 0
+    tv_flow: 0                # ← 新增：形变 TV
+    # tv_flow: 1e-3                # ← 新增：形变 TV
+    div_flow: 0               # ← 新增：散度惩罚（可先设 0）
+    z_consistency: 0          # ← 新增：切片一致
+    cycle: 0                  # ← 新增：弱循环（可先 0）
+
+visualizer_params:
+  kp_size: 2
+  draw_border: True
+  colormap: 'gist_rainbow'
+  region_bg_color: [1, 1, 1]

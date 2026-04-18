@@ -1,0 +1,39 @@
+dataset: mead
+
+preprocess:
+  script: paper_mead/tools/build_mead_stage1_mix123.py
+  raw_root: data/mead/raw
+  out_root: paper_mead/dataset/stage1_mead_frames_mix123_balanced_v1
+  actors: M003,M005,M007,M009,M011,M012,M013,M022
+  levels: level_1,level_2,level_3
+  clips_per_actor_level: 120
+  workers: 8
+
+train:
+  stage1:
+    script: paper_mead/code/stage1_regionmm_mead_baseline/run_stage1_mead.py
+    config: paper_mead/code/stage1_regionmm_mead_baseline/config/mead128_stage1_mix123_balanced_v1.yaml
+    out_dir: outputs/mead/stage1_regionmm_mix123
+    gpu: 0
+    device_ids: "0"
+  stage2:
+    script: paper_mead/code/stage2_flowmatching_mead/run_stage2_mead.py
+    frames_dir: paper_mead/dataset/stage1_mead_frames_mix123_balanced_v1/train
+    ae_checkpoint: outputs/mead/stage1_regionmm_mix123/snapshots/RegionMM.pth
+    restore_from: ""
+    out_dir: outputs/mead/stage2_flowmatching
+    gpu: 0
+    batch_size: 4
+
+infer:
+  config: shared_reference/base_configs/mug128.yaml
+  frames_dir: paper_mead/dataset/stage1_mead_frames_mix123_balanced_v1/test
+  ae_checkpoint: outputs/mead/stage1_regionmm_mix123/snapshots/RegionMM.pth
+  stage2_checkpoint: outputs/mead/stage2_flowmatching/snapshots/flowmatch_latest.pth
+  out_dir: outputs/mead/infer
+  n_frames: 40
+  image_size: 128
+  sampling: uniform
+  sample_ode_steps: 20
+  cond_scale: 1.0
+  fps: 8

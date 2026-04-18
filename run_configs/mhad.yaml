@@ -1,0 +1,37 @@
+dataset: mhad
+
+preprocess:
+  script: preprocessing/preprocess_MHAD.py
+  dataset_root: data/mhad/raw
+  out_dir: data/mhad/frames_lfdm_crop
+  mode: frames
+
+train:
+  stage1:
+    script: paper_mhad/train_stage1_regionmm_repro.py
+    config: shared_reference/base_configs/mhad128.yaml
+    frames_dir: data/mhad/frames_lfdm_crop
+    out_dir: outputs/mhad/stage1_regionmm
+    gpu: 0
+  stage2:
+    script: paper_mhad/train_stage2_flowmatching_dtw_repro.py
+    config: shared_reference/base_configs/mhad128.yaml
+    frames_dir: data/mhad/frames_lfdm_crop
+    ae_checkpoint: outputs/mhad/stage1_regionmm/snapshots/RegionMM.pth
+    restore_from: ""
+    out_dir: outputs/mhad/stage2_flowmatching
+    gpu: 0
+    batch_size: 6
+    final_step: 86400
+
+infer:
+  config: shared_reference/base_configs/mhad128.yaml
+  frames_dir: data/mhad/frames_lfdm_crop
+  ae_checkpoint: outputs/mhad/stage1_regionmm/snapshots/RegionMM.pth
+  stage2_checkpoint: outputs/mhad/stage2_flowmatching/snapshots/flowmatch_latest.pth
+  out_dir: outputs/mhad/infer
+  n_frames: 40
+  image_size: 128
+  sample_ode_steps: 20
+  cond_scale: 1.0
+  fps: 8

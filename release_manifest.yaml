@@ -1,0 +1,42 @@
+release:
+  name: neurips2026-paper-release
+  scope: preprocess_train_infer_only
+  datasets:
+    - mhad
+    - mead
+    - ukbb
+
+datasets:
+  mhad:
+    preprocess:
+      public_entry: pipelines/mhad/preprocess.py
+      actual_script: preprocessing/preprocess_MHAD.py
+    train:
+      stage1: paper_mhad/train_stage1_regionmm_repro.py
+      stage2: paper_mhad/train_stage2_flowmatching_dtw_repro.py
+    infer:
+      public_entry: pipelines/mhad/infer.py
+      actual_model: paper_mhad/flow_matching_dtw_model.py
+
+  mead:
+    preprocess:
+      public_entry: pipelines/mead/preprocess.py
+      actual_script: paper_mead/tools/build_mead_stage1_mix123.py
+    train:
+      stage1: paper_mead/code/stage1_regionmm_mead_baseline/run_stage1_mead.py
+      stage2: paper_mead/code/stage2_flowmatching_mead/run_stage2_mead.py
+    infer:
+      public_entry: pipelines/mead/infer.py
+      actual_model: paper_mhad/flow_matching_dtw_model.py
+
+  ukbb:
+    preprocess:
+      image_cache: preprocessing/ukbb/build_mr_cache_with_transform.py
+      split: paper_ukbb/split_dataset.py
+      seg_cache: preprocessing/ukbb/build_matched_seg_cache.py
+    train:
+      stage1: paper_ukbb/train_stage1_ukbb.py
+      stage2: paper_ukbb/train_stage2_ukbb.py
+    infer:
+      public_entry: pipelines/ukbb/infer.py
+      actual_model: paper_ukbb/models/stage2_flow_diffusion_model.py

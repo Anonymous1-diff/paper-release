@@ -1,0 +1,53 @@
+dataset: ukbb
+
+preprocess:
+  image_cache_script: preprocessing/ukbb/build_mr_cache_with_transform.py
+  split_script: paper_ukbb/split_dataset.py
+  seg_cache_script: preprocessing/ukbb/build_matched_seg_cache.py
+  mr_root: data/ukbb/matched/MR
+  ecg_root: data/ukbb/matched/ECG
+  transform_cache_dir: data/ukbb/cache_transform
+  split_json: dataset/NII/mr_ecg_split.json
+  split_seed: 42
+  matched_seg_root: data/ukbb/matched_seg
+  seg_cache_dir: data/ukbb/matched_seg_cache
+
+train:
+  stage1:
+    script: paper_ukbb/train_stage1_ukbb.py
+    config: paper_configs/Nii.yaml
+    out_dir: outputs/ukbb/stage1_regionmm
+    split_json: dataset/NII/mr_ecg_split.json
+    seg_cache_root: data/ukbb/matched_seg/seg
+    transform_cache_dir: data/ukbb/cache_transform
+    nnunet_model_folder: models/ukbb/nnunet_fold0
+    gpu: 0
+  stage2:
+    script: paper_ukbb/train_stage2_ukbb.py
+    snapshot_dir: outputs/ukbb/stage2_flowmatching/snapshots
+    img_dir: outputs/ukbb/stage2_flowmatching/imgshots
+    save_nii_dir: outputs/ukbb/stage2_flowmatching/generated_nii
+    restore_from: ""
+    cache_root: data/ukbb/cache_transform
+    split_json: dataset/NII/mr_ecg_split.json
+    flow_ckpt_path: outputs/ukbb/stage1_regionmm/snapshots/RegionMM.pth
+    soft_dtw_mask_dir: data/ukbb/matched_seg/seg
+    transform_cache_dir: data/ukbb/cache_transform
+    nnunet_model_folder: models/ukbb/nnunet_fold0
+    stmem_encoder_path: models/ukbb/st_mem_encoder.pth
+    gpu: 0
+    batch_size: 4
+    num_workers: 4
+
+infer:
+  config: paper_configs/mhad128.yaml
+  cache_root: data/ukbb/cache_transform
+  split_json: dataset/NII/mr_ecg_split.json
+  flow_ckpt_path: outputs/ukbb/stage1_regionmm/snapshots/RegionMM.pth
+  stage2_checkpoint: outputs/ukbb/stage2_flowmatching/snapshots/flowdiff.pth
+  stmem_encoder_path: models/ukbb/st_mem_encoder.pth
+  out_dir: outputs/ukbb/infer
+  split: test
+  image_size: 128
+  num_frames: 11
+  z_k: 8
