@@ -1,0 +1,971 @@
+# the code from https://github.com/lucidrains/video-diffusion-pytorch
+import math
+import torch
+from torch import nn, einsum
+import torch.nn.functional as F
+from functools import partial
+
+from torchvision import transforms as T
+from PIL import Image
+
+from tqdm import tqdm
+from einops import rearrange
+from einops_exts import rearrange_many
+
+from rotary_embedding_torch import RotaryEmbedding
+
+from stage2_core.modules.text import tokenize, bert_embed, BERT_MODEL_DIM
+# 这两出图的时候用
+
+DEBUG_SAVE_FLOW_SVG = True          # 想关掉就改成 False
+DEBUG_SAVE_DIR  = "./flowmatch_debug"   # 保存目录
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import matplotlib.pyplot as plt
+# helpers functions
+
+def _robust_norm01(arr: np.ndarray):
+    """1/99 分位鲁棒归一到 [0,1]，避免极端值"""
+    a, b = np.percentile(arr, [1, 99])
+    if b <= a:
+        b = a + 1e-6
+    x = (arr - a) / (b - a)
+    return np.clip(x, 0.0, 1.0)
+
+def exists(x):
+    return x is not None
+
+
+def noop(*args, **kwargs):
+    pass
+
+
+def is_odd(n):
+    return (n % 2) == 1
+
+
+def default(val, d):
+    if exists(val):
+        return val
+    return d() if callable(d) else d
+
+
+def cycle(dl):
+    while True:
+        for data in dl:
+            yield data
+
+
+def num_to_groups(num, divisor):
+    groups = num // divisor
+    remainder = num % divisor
+    arr = [divisor] * groups
+    if remainder > 0:
+        arr.append(remainder)
+    return arr
+
+
+def prob_mask_like(shape, prob, device):
+    if prob == 1:
+        return torch.ones(shape, device=device, dtype=torch.bool)
+    elif prob == 0:
+        return torch.zeros(shape, device=device, dtype=torch.bool)
+    else:
+        return torch.zeros(shape, device=device).float().uniform_(0, 1) < prob
+
+
+def is_list_str(x):
+    if not isinstance(x, (list, tuple)):
+        return False
+    return all([type(el) == str for el in x])
+
+
+# relative positional bias
+
+class RelativePositionBias(nn.Module):
+    def __init__(
+            self,
+            heads=8,
+            num_buckets=32,
+            max_distance=128
+    ):
+        super().__init__()
+        self.num_buckets = num_buckets
+        self.max_distance = max_distance
+        self.relative_attention_bias = nn.Embedding(num_buckets, heads)
+
+    @staticmethod
+    def _relative_position_bucket(relative_position, num_buckets=32, max_distance=128):
+        ret = 0
+        n = -relative_position
+
+        num_buckets //= 2
+        ret += (n < 0).long() * num_buckets
+        n = torch.abs(n)
+
+        max_exact = num_buckets // 2
+        is_small = n < max_exact
+
+        val_if_large = max_exact + (
+                torch.log(n.float() / max_exact) / math.log(max_distance / max_exact) * (num_buckets - max_exact)
+        ).long()
+        val_if_large = torch.min(val_if_large, torch.full_like(val_if_large, num_buckets - 1))
+
+        ret += torch.where(is_small, n, val_if_large)
+        return ret
+
+    def forward(self, n, device):
+        q_pos = torch.arange(n, dtype=torch.long, device=device)
+        k_pos = torch.arange(n, dtype=torch.long, device=device)
+        rel_pos = rearrange(k_pos, 'j -> 1 j') - rearrange(q_pos, 'i -> i 1')
+        rp_bucket = self._relative_position_bucket(rel_pos, num_buckets=self.num_buckets,
+                                                   max_distance=self.max_distance)
+        values = self.relative_attention_bias(rp_bucket)
+        return rearrange(values, 'i j h -> h i j')
+
+
+# small helper modules
+
+class EMA():
+    def __init__(self, beta):
+        super().__init__()
+        self.beta = beta
+
+    def update_model_average(self, ma_model, current_model):
+        for current_params, ma_params in zip(current_model.parameters(), ma_model.parameters()):
+            old_weight, up_weight = ma_params.data, current_params.data
+            ma_params.data = self.update_average(old_weight, up_weight)
+
+    def update_average(self, old, new):
+        if old is None:
+            return new
+        return old * self.beta + (1 - self.beta) * new
+
+
+class Residual(nn.Module):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, x, *args, **kwargs):
+        return self.fn(x, *args, **kwargs) + x
+
+
+class SinusoidalPosEmb(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, x):
+        device = x.device
+        half_dim = self.dim // 2
+        emb = math.log(10000) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        emb = x[:, None] * emb[None, :]
+        emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
+        return emb
+
+
+def Upsample(dim, use_deconv=True, padding_mode="reflect"):
+    if use_deconv:
+        return nn.ConvTranspose3d(dim, dim, (1, 4, 4), (1, 2, 2), (0, 1, 1))
+    else:
+        return nn.Sequential(
+            nn.Upsample(scale_factor=(1, 2, 2), mode='nearest'),
+            nn.Conv3d(dim, dim, (1, 3, 3), (1, 1, 1), (0, 1, 1), padding_mode=padding_mode)
+        )
+
+
+def Downsample(dim):
+    return nn.Conv3d(dim, dim, (1, 4, 4), (1, 2, 2), (0, 1, 1))
+
+
+class LayerNorm(nn.Module):
+    def __init__(self, dim, eps=1e-5):
+        super().__init__()
+        self.eps = eps
+        self.gamma = nn.Parameter(torch.ones(1, dim, 1, 1, 1))
+
+    def forward(self, x):
+        var = torch.var(x, dim=1, unbiased=False, keepdim=True)
+        mean = torch.mean(x, dim=1, keepdim=True)
+        return (x - mean) / (var + self.eps).sqrt() * self.gamma
+
+
+class PreNorm(nn.Module):
+    def __init__(self, dim, fn):
+        super().__init__()
+        self.fn = fn
+        self.norm = LayerNorm(dim)
+
+    def forward(self, x, **kwargs):
+        x = self.norm(x)
+        return self.fn(x, **kwargs)
+
+
+# building block modules
+
+
+class Block(nn.Module):
+    def __init__(self, dim, dim_out, groups=8):
+        super().__init__()
+        self.proj = nn.Conv3d(dim, dim_out, (1, 3, 3), padding=(0, 1, 1))
+        self.norm = nn.GroupNorm(groups, dim_out)
+        self.act = nn.SiLU()
+
+    def forward(self, x, scale_shift=None):
+        x = self.proj(x)
+        x = self.norm(x)
+
+        if exists(scale_shift):
+            scale, shift = scale_shift
+            x = x * (scale + 1) + shift
+
+        return self.act(x)
+
+
+class ResnetBlock(nn.Module):
+    def __init__(self, dim, dim_out, *, time_emb_dim=None, groups=8):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(time_emb_dim, dim_out * 2)
+        ) if exists(time_emb_dim) else None
+
+        self.block1 = Block(dim, dim_out, groups=groups)
+        self.block2 = Block(dim_out, dim_out, groups=groups)
+        self.res_conv = nn.Conv3d(dim, dim_out, 1) if dim != dim_out else nn.Identity()
+
+    def forward(self, x, time_emb=None):
+        scale_shift = None
+        if exists(self.mlp):
+            assert exists(time_emb), 'time emb must be passed in'
+            time_emb = self.mlp(time_emb)
+            time_emb = rearrange(time_emb, 'b c -> b c 1 1 1')
+            scale_shift = time_emb.chunk(2, dim=1)
+
+        h = self.block1(x, scale_shift=scale_shift)
+
+        h = self.block2(h)
+        return h + self.res_conv(x)
+
+
+class SpatialLinearAttention(nn.Module):
+    def __init__(self, dim, heads=4, dim_head=32):
+        super().__init__()
+        self.scale = dim_head ** -0.5
+        self.heads = heads
+        hidden_dim = dim_head * heads
+        self.to_qkv = nn.Conv2d(dim, hidden_dim * 3, 1, bias=False)
+        self.to_out = nn.Conv2d(hidden_dim, dim, 1)
+
+    def forward(self, x):
+        b, c, f, h, w = x.shape
+        x = rearrange(x, 'b c f h w -> (b f) c h w')
+
+        qkv = self.to_qkv(x).chunk(3, dim=1)
+        q, k, v = rearrange_many(qkv, 'b (h c) x y -> b h c (x y)', h=self.heads)
+
+        q = q.softmax(dim=-2)
+        k = k.softmax(dim=-1)
+
+        q = q * self.scale
+        context = torch.einsum('b h d n, b h e n -> b h d e', k, v)
+
+        out = torch.einsum('b h d e, b h d n -> b h e n', context, q)
+        out = rearrange(out, 'b h c (x y) -> b (h c) x y', h=self.heads, x=h, y=w)
+        out = self.to_out(out)
+        return rearrange(out, '(b f) c h w -> b c f h w', b=b)
+
+
+# attention along space and time
+
+class EinopsToAndFrom(nn.Module):
+    def __init__(self, from_einops, to_einops, fn):
+        super().__init__()
+        self.from_einops = from_einops
+        self.to_einops = to_einops
+        self.fn = fn
+
+    def forward(self, x, **kwargs):
+        shape = x.shape
+        reconstitute_kwargs = dict(tuple(zip(self.from_einops.split(' '), shape)))
+        x = rearrange(x, f'{self.from_einops} -> {self.to_einops}')
+        x = self.fn(x, **kwargs)
+        x = rearrange(x, f'{self.to_einops} -> {self.from_einops}', **reconstitute_kwargs)
+        return x
+
+
+class Attention(nn.Module):
+    def __init__(
+            self,
+            dim,
+            heads=4,
+            dim_head=32,
+            rotary_emb=None
+    ):
+        super().__init__()
+        self.scale = dim_head ** -0.5
+        self.heads = heads
+        hidden_dim = dim_head * heads
+
+        self.rotary_emb = rotary_emb
+        self.to_qkv = nn.Linear(dim, hidden_dim * 3, bias=False)
+        self.to_out = nn.Linear(hidden_dim, dim, bias=False)
+
+    def forward(
+            self,
+            x,
+            pos_bias=None,
+            focus_present_mask=None
+    ):
+        n, device = x.shape[-2], x.device
+
+        qkv = self.to_qkv(x).chunk(3, dim=-1)
+
+        if exists(focus_present_mask) and focus_present_mask.all():
+            # if all batch samples are focusing on present
+            # it would be equivalent to passing that token's values through to the output
+            values = qkv[-1]
+            return self.to_out(values)
+
+        # split out heads
+
+        q, k, v = rearrange_many(qkv, '... n (h d) -> ... h n d', h=self.heads)
+
+        # scale
+
+        q = q * self.scale
+
+        # rotate positions into queries and keys for time attention
+
+        if exists(self.rotary_emb):
+            q = self.rotary_emb.rotate_queries_or_keys(q)
+            k = self.rotary_emb.rotate_queries_or_keys(k)
+
+        # similarity
+
+        sim = einsum('... h i d, ... h j d -> ... h i j', q, k)
+
+        # relative positional bias
+
+        if exists(pos_bias):
+            sim = sim + pos_bias
+
+        if exists(focus_present_mask) and not (~focus_present_mask).all():
+            attend_all_mask = torch.ones((n, n), device=device, dtype=torch.bool)
+            attend_self_mask = torch.eye(n, device=device, dtype=torch.bool)
+
+            mask = torch.where(
+                rearrange(focus_present_mask, 'b -> b 1 1 1 1'),
+                rearrange(attend_self_mask, 'i j -> 1 1 1 i j'),
+                rearrange(attend_all_mask, 'i j -> 1 1 1 i j'),
+            )
+
+            sim = sim.masked_fill(~mask, -torch.finfo(sim.dtype).max)
+
+        # numerical stability
+
+        sim = sim - sim.amax(dim=-1, keepdim=True).detach()
+        attn = sim.softmax(dim=-1)
+
+        # aggregate values
+
+        out = einsum('... h i j, ... h j d -> ... h i d', attn, v)
+        out = rearrange(out, '... h n d -> ... n (h d)')
+        return self.to_out(out)
+
+
+# model
+class Unet3D(nn.Module):
+    def __init__(
+            self,
+            dim,
+            cond_dim=None,                 # 条件向量维度（例如你的 ECG embedding 维度）
+            out_grid_dim=2,                # ★ 输出通道数 = 预测噪声通道数（你的任务里应设为 4*D）
+            out_conf_dim=1,                # 旧版用于第二个头（occlusion），现在不再使用
+            dim_mults=(1, 2, 4, 8),
+            channels=3,                    # ★ 输入通道数 = x_noisy 通道 + ref_fea 通道（例如 4*D + 256）
+            attn_heads=8,
+            attn_dim_head=32,
+            use_bert_text_cond=False,      # 若走文本，这里会把 cond_dim 设为 BERT 维度
+            init_dim=None,
+            init_kernel_size=7,
+            use_sparse_linear_attn=True,
+            resnet_groups=8,
+            use_final_activation=False,    # 是否对输出做 Tanh 等，通常预测噪声不需要
+            learn_null_cond=False,         # 学习到的 null token 或固定 0 向量
+            use_deconv=True,
+            padding_mode="zeros",
+    ):
+        super().__init__()
+        self.channels = channels
+
+        # === temporal attention & relative pos ===
+        rotary_emb = RotaryEmbedding(min(32, attn_dim_head))
+        temporal_attn = lambda dim: EinopsToAndFrom(
+            'b c f h w', 'b (h w) f c',
+            Attention(dim, heads=attn_heads, dim_head=attn_dim_head, rotary_emb=rotary_emb)
+        )
+        self.time_rel_pos_bias = RelativePositionBias(heads=attn_heads, max_distance=32)
+
+        # === initial conv ===
+        init_dim = default(init_dim, dim)
+        assert is_odd(init_kernel_size)
+        init_padding = init_kernel_size // 2
+        self.init_conv = nn.Conv3d(
+            channels, init_dim, (1, init_kernel_size, init_kernel_size),
+            padding=(0, init_padding, init_padding)
+        )
+        self.init_temporal_attn = Residual(PreNorm(init_dim, temporal_attn(init_dim)))
+
+        # === dims ===
+        dims = [init_dim, *map(lambda m: dim * m, dim_mults)]
+        in_out = list(zip(dims[:-1], dims[1:]))
+
+        # === time conditioning ===
+        time_dim = dim * 4
+        self.time_mlp = nn.Sequential(
+            SinusoidalPosEmb(dim),
+            nn.Linear(dim, time_dim),
+            nn.GELU(),
+            nn.Linear(time_dim, time_dim)
+        )
+
+        # === cond (text / ecg / etc.) ===
+        self.has_cond = exists(cond_dim) or use_bert_text_cond
+        cond_dim = BERT_MODEL_DIM if use_bert_text_cond else cond_dim
+
+        # null token：学习 or 固定 0
+        self.learn_null_cond = learn_null_cond
+        if self.has_cond:
+            if self.learn_null_cond:
+                self.null_cond_emb = nn.Parameter(torch.randn(1, cond_dim))
+            else:
+                self.register_buffer('null_cond_emb', torch.zeros(1, cond_dim))
+        else:
+            self.null_cond_emb = None
+
+        cond_dim = time_dim + int(cond_dim or 0)
+
+        # === encoder (downs) ===
+        self.downs = nn.ModuleList([])
+        self.ups = nn.ModuleList([])
+        num_resolutions = len(in_out)
+
+        block_klass = partial(ResnetBlock, groups=resnet_groups)
+        block_klass_cond = partial(block_klass, time_emb_dim=cond_dim)
+
+        for ind, (dim_in, dim_out) in enumerate(in_out):
+            is_last = ind >= (num_resolutions - 1)
+            self.downs.append(nn.ModuleList([
+                block_klass_cond(dim_in, dim_out),
+                block_klass_cond(dim_out, dim_out),
+                Residual(PreNorm(dim_out, SpatialLinearAttention(dim_out, heads=attn_heads)))
+                    if use_sparse_linear_attn else nn.Identity(),
+                Residual(PreNorm(dim_out, temporal_attn(dim_out))),
+                Downsample(dim_out) if not is_last else nn.Identity()
+            ]))
+
+        # === middle ===
+        mid_dim = dims[-1]
+        self.mid_block1 = block_klass_cond(mid_dim, mid_dim)
+        spatial_attn = EinopsToAndFrom('b c f h w', 'b f (h w) c', Attention(mid_dim, heads=attn_heads))
+        self.mid_spatial_attn = Residual(PreNorm(mid_dim, spatial_attn))
+        self.mid_temporal_attn = Residual(PreNorm(mid_dim, temporal_attn(mid_dim)))
+        self.mid_block2 = block_klass_cond(mid_dim, mid_dim)
+
+        # === decoder (ups) ===
+        for ind, (dim_in, dim_out) in enumerate(reversed(in_out)):
+            is_last = ind >= (num_resolutions - 1)
+            self.ups.append(nn.ModuleList([
+                block_klass_cond(dim_out * 2, dim_in),
+                block_klass_cond(dim_in, dim_in),
+                Residual(PreNorm(dim_in, SpatialLinearAttention(dim_in, heads=attn_heads)))
+                    if use_sparse_linear_attn else nn.Identity(),
+                Residual(PreNorm(dim_in, temporal_attn(dim_in))),
+                Upsample(dim_in, use_deconv, padding_mode) if not is_last else nn.Identity()
+            ]))
+
+        # === single output head (predict noise only) ===
+        self.final_conv = nn.Sequential(
+            block_klass(dim * 2, dim),
+            nn.Conv3d(dim, out_grid_dim, 1)      # ★ 输出通道 = 你的“噪声通道数”，例如 4*D
+        )
+
+        self.use_final_activation = use_final_activation
+        self.final_activation = nn.Tanh() if use_final_activation else nn.Identity()
+
+        # 兼容旧接口：不再使用第二输出头（occlusion_map）
+        # self.occlusion_map = ...
+
+    # ---------- CFG：确定性两次前向（uncond + cond），采样/推理/训练均可用 ----------
+    def forward_with_cond_scale(
+        self,
+        x, time,
+        cond=None,
+        cond_scale=1.,
+        null_cond_prob=0.,         # 这里不随机丢条件，留给训练的 forward 使用
+        none_cond_mask=None,
+        focus_present_mask=None,
+        prob_focus_present=0.
+    ):
+        # 无条件或 cond_scale == 1，直接一次前向
+        if (not self.has_cond) or (cond is None) or (cond_scale == 1.0):
+            return self.forward(
+                x, time, cond=cond,
+                null_cond_prob=0.0,
+                none_cond_mask=none_cond_mask,
+                focus_present_mask=focus_present_mask,
+                prob_focus_present=prob_focus_present
+            )
+
+        # uncond 分支：强制用 null token，且不做随机丢弃
+        if self.has_cond:
+            null_cond = self.null_cond_emb.expand(x.shape[0], -1)
+        else:
+            null_cond = None
+
+        pred_uncond = self.forward(
+            x, time, cond=null_cond,
+            null_cond_prob=0.0,
+            none_cond_mask=None,
+            focus_present_mask=focus_present_mask,
+            prob_focus_present=prob_focus_present
+        )
+
+        # cond 分支
+        pred_cond = self.forward(
+            x, time, cond=cond,
+            null_cond_prob=0.0,
+            none_cond_mask=none_cond_mask,
+            focus_present_mask=focus_present_mask,
+            prob_focus_present=prob_focus_present
+        )
+
+        return pred_uncond + (pred_cond - pred_uncond) * cond_scale
+
+    def forward(
+            self,
+            x,
+            time,
+            cond=None,
+            null_cond_prob=0.,       # ★ 训练时可>0，做随机丢条件；采样/评估时应置 0
+            none_cond_mask=None,
+            focus_present_mask=None,
+            prob_focus_present=0.
+    ):
+        # 当启用条件分支时，必须给 cond；否则忽略
+        if self.has_cond:
+            assert exists(cond), 'cond must be passed in if cond_dim specified'
+        batch, device = x.shape[0], x.device
+
+        # present focus（原逻辑保留）
+        focus_present_mask = default(
+            focus_present_mask,
+            lambda: prob_mask_like((batch,), prob_focus_present, device=device)
+        )
+
+        time_rel_pos_bias = self.time_rel_pos_bias(x.shape[2], device=x.device)
+
+        # stem
+        x = self.init_conv(x)
+        r = x.clone()
+        x = self.init_temporal_attn(x, pos_bias=time_rel_pos_bias)
+
+        # time emb
+        t = self.time_mlp(time) if exists(self.time_mlp) else None
+
+        # classifier-free（训练时随机）：把部分 cond 替换为 null_token
+        if self.has_cond:
+            # 随机 mask（按 batch 维）
+            rand_mask = prob_mask_like((batch,), null_cond_prob, device=device)
+            if none_cond_mask is not None:
+                ext_mask = torch.tensor(none_cond_mask, device=device, dtype=torch.bool)
+                rand_mask = torch.logical_or(rand_mask, ext_mask)
+
+            # cond: (B, cond_dim)；按 mask 替换为 null token
+            cond = torch.where(rearrange(rand_mask, 'b -> b 1'), self.null_cond_emb, cond)
+
+            # 拼到 time emb
+            t = torch.cat((t, cond), dim=-1)
+
+        # encoder
+        h = []
+        for block1, block2, spatial_attn, temporal_attn, downsample in self.downs:
+            x = block1(x, t)
+            x = block2(x, t)
+            x = spatial_attn(x)
+            x = temporal_attn(x, pos_bias=time_rel_pos_bias, focus_present_mask=focus_present_mask)
+            h.append(x)
+            x = downsample(x)
+
+        # middle
+        x = self.mid_block1(x, t)
+        x = self.mid_spatial_attn(x)
+        x = self.mid_temporal_attn(x, pos_bias=time_rel_pos_bias, focus_present_mask=focus_present_mask)
+        x = self.mid_block2(x, t)
+
+        # decoder
+        for block1, block2, spatial_attn, temporal_attn, upsample in self.ups:
+            x = torch.cat((x, h.pop()), dim=1)
+            x = block1(x, t)
+            x = block2(x, t)
+            x = spatial_attn(x)
+            x = temporal_attn(x, pos_bias=time_rel_pos_bias, focus_present_mask=focus_present_mask)
+            x = upsample(x)
+
+        # skip + head
+        x = torch.cat((x, r), dim=1)
+        out = self.final_conv(x)
+        out = self.final_activation(out)   # 默认 Identity；若你需要 Tanh 可开启
+        return out
+# gaussian diffusion trainer class
+
+def extract(a, t, x_shape):
+    b, *_ = t.shape
+    out = a.gather(-1, t)
+    return out.reshape(b, *((1,) * (len(x_shape) - 1)))
+
+
+def cosine_beta_schedule(timesteps, s=0.008):
+    """
+    cosine schedule
+    as proposed in https://openreview.net/forum?id=-NEXDKk8gZ
+    """
+    steps = timesteps + 1
+    x = torch.linspace(0, timesteps, steps, dtype=torch.float64)
+    alphas_cumprod = torch.cos(((x / timesteps) + s) / (1 + s) * torch.pi * 0.5) ** 2
+    alphas_cumprod = alphas_cumprod / alphas_cumprod[0]
+    betas = 1 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
+    return torch.clip(betas, 0, 0.9999)
+
+
+class FlowMatchingModel(nn.Module):
+    def __init__(
+        self,
+        denoise_fn,
+        image_size,
+        num_frames,
+        channels,
+        phi_embed_dim=128,
+        phi_identity_prob=0.3,
+        phi_noise_scale=0.2,
+    ):
+        super().__init__()
+        self.denoise_fn = denoise_fn
+        self.image_size = image_size      # Hf
+        self.num_frames = num_frames      # T
+        self.channels = channels          # out_ch = 4*Df
+        self.debug_counter = 0   # 用来区分不同 step 的输出 
+        self.phi_embed_dim = phi_embed_dim
+        self.phi_identity_prob = phi_identity_prob
+        self.phi_noise_scale = phi_noise_scale
+        self.phi_mlp = nn.Sequential(
+            nn.Linear(num_frames, phi_embed_dim),
+            nn.GELU(),
+            nn.Linear(phi_embed_dim, phi_embed_dim),
+        )
+
+    def _align_fea_to_x(self, x, fea):
+        # x:   (B, Cx, T, H, W)
+        # fea: (B, Cf, T, H, W) or (B, Cf, H, W)
+        fea = fea.to(device=x.device, dtype=x.dtype, non_blocking=True)
+
+        if fea.ndim == 4:
+            # (B,C,H,W) -> repeat along T
+            B, C, H0, W0 = fea.shape
+            Tlen = x.shape[2]
+            fea = fea.unsqueeze(2).repeat(1, 1, Tlen, 1, 1)
+
+        Ft, Ht, Wt = x.shape[-3:]
+        F0, H0, W0 = fea.shape[-3:]
+        if (F0, H0, W0) != (Ft, Ht, Wt):
+            fea = F.interpolate(fea, size=(Ft, Ht, Wt),
+                                mode='trilinear', align_corners=True)
+        return fea
+
+    def sample_tau_and_mix(self, x0):
+        """
+        x0: teacher flow pack (B,C,T,H,W)
+        returns:
+          x_tau  : (B,C,T,H,W)
+          tau    : (B,)  in [0,1]
+          x1     : (B,C,T,H,W)
+          v_star : (B,C,T,H,W)   = x1 - x0
+        """
+        B, C, T, H, W = x0.shape
+        device = x0.device
+        dtype  = x0.dtype
+
+        x1 = torch.randn_like(x0)             # prior endpoint
+        tau = torch.rand(B, device=device, dtype=dtype)  # (B,)
+
+        tau_b = tau.view(B,1,1,1,1)
+        x_tau  = (1 - tau_b) * x0 + tau_b * x1
+        v_star = x1 - x0
+
+        return x_tau, tau, x1, v_star
+
+    def _linear_phi(self, batch, num_frames, device, dtype):
+        phi = torch.linspace(0.0, 1.0, steps=num_frames, device=device, dtype=dtype)
+        return phi.unsqueeze(0).expand(batch, -1)
+
+    def _sample_random_phi(self, batch, num_frames, device, dtype):
+        noise = torch.randn(batch, num_frames - 1, device=device, dtype=dtype)
+        noise = noise * self.phi_noise_scale
+        deltas = F.softplus(noise + 1.0)
+        cumsum = torch.cumsum(deltas, dim=1)
+        cumsum = cumsum / cumsum[:, -1:].clamp_min(1e-6)
+        phi = torch.cat([torch.zeros(batch, 1, device=device, dtype=dtype), cumsum], dim=1)
+
+        if self.phi_identity_prob <= 0:
+            return phi
+
+        keep_mask = torch.rand(batch, device=device) < self.phi_identity_prob
+        if keep_mask.any():
+            phi_linear = self._linear_phi(batch, num_frames, device, dtype)
+            phi = torch.where(keep_mask.view(batch, 1), phi_linear, phi)
+        return phi
+
+    def _resample_time(self, vid_bcthw, phi_t):
+        """
+        Resample a (B, C, T, H, W) tensor along time using phi in [0,1].
+        """
+        B, C, T, H, W = vid_bcthw.shape
+        if phi_t.dim() == 1:
+            phi = phi_t.unsqueeze(0).expand(B, -1)
+        else:
+            phi = phi_t
+        pos = phi * (T - 1)
+        t0 = torch.floor(pos).long().clamp(0, T - 1)
+        t1 = (t0 + 1).clamp(0, T - 1)
+        w1 = (pos - t0.float()).view(B, 1, T, 1, 1)
+        w0 = 1.0 - w1
+
+        idx0 = t0.view(B, 1, T, 1, 1).expand(B, C, T, H, W)
+        idx1 = t1.view(B, 1, T, 1, 1).expand(B, C, T, H, W)
+        v0 = torch.gather(vid_bcthw, 2, idx0)
+        v1 = torch.gather(vid_bcthw, 2, idx1)
+        return w0 * v0 + w1 * v1
+
+    def _build_dynamic_cond(self, cond_ecg, phi):
+        phi = phi.to(device=cond_ecg.device, dtype=cond_ecg.dtype, non_blocking=True)
+        phi_emb = self.phi_mlp(phi)
+        return torch.cat([cond_ecg, phi_emb], dim=-1)
+
+    def forward(self, x0, cond_spatial, cond_ecg, phi=None, return_v_pred=False):
+        """
+        x0            (B,C,T,H,W)     teacher flow pack
+        cond_spatial  (B,Cref,T,H?,W?)  (or (B,Cref,H?,W?))
+        cond_ecg      (B,E)
+        phi           (B,T) optional, monotone in [0,1]
+        """
+        B, _, T, _, _ = x0.shape
+        if phi is None:
+            if self.training:
+                phi = self._sample_random_phi(B, T, x0.device, x0.dtype)
+            else:
+                phi = self._linear_phi(B, T, x0.device, x0.dtype)
+
+        x0 = self._resample_time(x0, phi)
+        cond_dyn = self._build_dynamic_cond(cond_ecg, phi)
+
+        # 1. sample tau
+        x_tau, tau, x1, v_star = self.sample_tau_and_mix(x0)   # tau:(B,)
+
+        # 2. spatial cond match x_tau size
+        cond_spatial = self._align_fea_to_x(x_tau, cond_spatial)  # (B,Cref,T,H,W)
+
+        # 3. build tau_img channel like we do in your original draft
+        B, _, T, H, W = x_tau.shape
+        tau_img = tau.view(B,1,1,1,1).expand(B,1,T,H,W)      # (B,1,T,H,W)
+
+        # 4. concat input channels exactly like training spec
+        x_in = torch.cat([x_tau, cond_spatial, tau_img], dim=1)   # (B, C+Cref+1, T,H,W)
+
+        # 5. "time" input to Unet (must be shape (B,) long)
+        tau_for_net = (tau * 999).long().clamp(min=0, max=999)    # (B,)
+
+        # 6. predict velocity
+        v_pred = self.denoise_fn.forward(
+            x_in,
+            tau_for_net,
+            cond=cond_dyn,
+            null_cond_prob=0.0,
+            none_cond_mask=None
+        )  # (B,C,T,H,W)
+
+        # 7. match target velocity
+        loss = F.mse_loss(v_pred, v_star)
+        # ======================================================
+        # # 8. ★ DEBUG: 保存 x1 / v_star / v_pred 每个 slice×time 的 SVG
+        # # ======================================================
+        # if DEBUG_SAVE_FLOW_SVG:
+        #     os.makedirs(DEBUG_SAVE_DIR, exist_ok=True)
+        #     C = v_pred.shape[1]
+        #     Df = C // 4
+
+        #     # 为这一次 forward 建一个总目录
+        #     step_id = getattr(self, "debug_counter", 0)
+        #     step_root = Path(DEBUG_SAVE_DIR) / f"step_{step_id:06d}"
+        #     for sub in ["x1", "v_star", "v_pred"]:
+        #         (step_root / sub).mkdir(parents=True, exist_ok=True)
+
+        #     # 逐 batch（建议 batch=1）
+        #     for b_idx in range(B):
+        #         # reshape 成 (4,Df,T,H,W)
+        #         x1_b     = x1[b_idx].contiguous().view(4, Df, T, H, W)
+        #         v_star_b = v_star[b_idx].contiguous().view(4, Df, T, H, W)
+        #         v_pred_b = v_pred[b_idx].contiguous().view(4, Df, T, H, W)
+
+        #         # 只取 flow 分量 (0,1,2)
+        #         x1_flow     = x1_b[0:3]
+        #         v_star_flow = v_star_b[0:3]
+        #         v_pred_flow = v_pred_b[0:3]
+
+        #         for z in range(Df):
+        #             for cat_name, tensor in zip(
+        #                 ["x1", "v_star", "v_pred"],
+        #                 [x1_flow, v_star_flow, v_pred_flow]
+        #             ):
+        #                 z_dir = step_root / cat_name / f"z_{z:02d}"
+        #                 z_dir.mkdir(parents=True, exist_ok=True)
+
+        #                 for t_idx in range(T):
+        #                     vec = tensor[:, z, t_idx]                 # (3,H,W)
+        #                     mag = torch.linalg.norm(vec, dim=0)       # (H,W)
+        #                     img = _robust_norm01(mag.detach().cpu().numpy())
+
+        #                     plt.figure(figsize=(2.2, 2.2))
+        #                     plt.imshow(img, cmap="gray")
+        #                     plt.axis("off")
+        #                     plt.tight_layout(pad=0)
+        #                     svg_path = z_dir / f"{cat_name}_t{t_idx:02d}.svg"
+        #                     plt.savefig(svg_path, format="svg",
+        #                                 bbox_inches="tight", pad_inches=0)
+        #                     plt.close()
+
+        #     self.debug_counter = step_id + 1
+        #     print(f"[FlowMatch DEBUG] SVGs saved to {step_root}")
+
+
+        if return_v_pred:
+            return loss, v_pred
+        return loss
+    
+    def integrate_ode(self, cond_spatial, cond_ecg, steps=20, phi=None, enable_grad=False):
+        """
+        cond_spatial: (B,Cref,T,H,W) 已经跟 teacher/x0 对齐过的特征 (注意要跟训练时同尺度)
+        cond_ecg    : (B,E)
+        phi         : (B,T) optional, monotone in [0,1]
+
+        return:
+            x (B,C,T,H,W)  -- 这应该就是学到的 flow pack
+        """
+        ctx = torch.enable_grad() if enable_grad else torch.no_grad()
+        with ctx:
+            device = cond_spatial.device
+            B, _, T, H, W = cond_spatial.shape
+            if phi is None:
+                phi = self._linear_phi(B, T, device, cond_spatial.dtype)
+            cond_dyn = self._build_dynamic_cond(cond_ecg, phi)
+
+            # 初始 x1 ~ N(0,1)
+            x = torch.randn(B, self.channels, T, H, W, device=device)
+
+            # tau 从 1 -> 0
+            taus = torch.linspace(1., 0., steps+1, device=device)
+
+            for i in range(len(taus) - 1):
+                tau_hi = taus[i]      # scalar
+                tau_lo = taus[i+1]
+                dt     = tau_lo - tau_hi   # negative step
+
+                # ---- make tau_hi broadcastable ----
+                tau_vec = (tau_hi * torch.ones(B, device=device))   # shape (B,)
+                tau_img = tau_hi.view(1,1,1,1,1).expand(B,1,T,H,W)  # (B,1,T,H,W)
+
+                # ---- match training input channel concat ----
+                x_in = torch.cat([x, cond_spatial, tau_img], dim=1) # (B, C+Cref+1, T,H,W)
+
+                # ---- forward model to get velocity v_pred ----
+                tau_for_net = (tau_vec * 999).long().clamp(min=0, max=999)  # (B,)
+                v_pred = self.denoise_fn.forward(
+                    x_in,
+                    tau_for_net,
+                    cond=cond_dyn,
+                    null_cond_prob=0.0,
+                    none_cond_mask=None
+                )  # (B,C,T,H,W)
+
+                # ---- Euler step: x += dt * v ----
+                x = x + dt * v_pred
+
+            # tau≈0 时的 x
+            return x
+
+# trainer class
+CHANNELS_TO_MODE = {
+    1: 'L',
+    3: 'RGB',
+    4: 'RGBA'
+}
+
+
+def seek_all_images(img, channels=3):
+    assert channels in CHANNELS_TO_MODE, f'channels {channels} invalid'
+    mode = CHANNELS_TO_MODE[channels]
+
+    i = 0
+    while True:
+        try:
+            img.seek(i)
+            yield img.convert(mode)
+        except EOFError:
+            break
+        i += 1
+
+
+# tensor of shape (channels, frames, height, width) -> gif
+
+def video_tensor_to_gif(tensor, path, duration=120, loop=0, optimize=True):
+    images = map(T.ToPILImage(), tensor.unbind(dim=1))
+    first_img, *rest_imgs = images
+    first_img.save(path, save_all=True, append_images=rest_imgs, duration=duration, loop=loop, optimize=optimize)
+    return images
+
+
+# gif -> (channels, frame, height, width) tensor
+
+def gif_to_tensor(path, channels=3, transform=T.ToTensor()):
+    img = Image.open(path)
+    tensors = tuple(map(transform, seek_all_images(img, channels=channels)))
+    return torch.stack(tensors, dim=1)
+
+
+def identity(t, *args, **kwargs):
+    return t
+
+
+def normalize_img(t):
+    return t * 2 - 1
+
+
+# def unnormalize_img(t):
+#     return (t + 1) * 0.5
+
+
+def cast_num_frames(t, *, frames):
+    f = t.shape[1]
+
+    if f == frames:
+        return t
+
+    if f > frames:
+        return t[:, :frames]
+
+    return F.pad(t, (0, 0, 0, 0, 0, frames - f))
